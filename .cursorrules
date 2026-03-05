@@ -1,0 +1,15 @@
+# 代码知识治理平台 - Cursor 规则
+
+## 分析功能调用
+
+调用分析功能时，请参考 `docs/ai-usage-guide.md`，其中包含：
+- 入口命令与参数
+- 输入输出结构
+- 配置说明
+- 调用示例
+
+## 主要入口
+
+- 单仓库分析：`node scripts/analyze-one.js <repo_path> [repo_name]`
+- 批量扫描分析：`node scanner/index.js [path] --analyze`
+- 批量二轮：`node scripts/batch-second-pass.js --all`

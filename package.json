@@ -1,0 +1,18 @@
+{
+  "name": "code-knowledge-platform",
+  "version": "1.0.0",
+  "description": "企业代码知识治理平台 - 扫描器",
+  "main": "scanner/index.js",
+  "scripts": {
+    "test": "node --test tests/",
+    "scan": "node scanner/index.js",
+    "scan:prod": "node scanner/index.js /path/to/prod",
+    "scan:analyze": "node scanner/index.js . --analyze",
+    "analyze:one": "node scripts/analyze-one.js",
+    "batch:second-pass": "node scripts/batch-second-pass.js --all",
+    "batch:second-pass:dry": "node scripts/batch-second-pass.js --dry-run"
+  },
+  "dependencies": {
+    "sqlite3": "^5.1.7"
+  }
+}
