@@ -7,6 +7,11 @@ const SecondPassLoader = require('./second_pass_loader')
 const SecondPassAnalyzer = require('./second_pass_analyzer')
 const { updateReadmeWithSummary } = require('./readme_summarizer')
 const { analyzeDependencies } = require('./dependency_analyzer')
+const FileCache = require('./file_cache')
+const CodePreprocessor = require('./code_preprocessor')
+const PromptTemplates = require('./prompt_templates')
+const QualityEvaluator = require('./quality_evaluator')
+const HealthAnalyzer = require('./health_analyzer')
 
 // MiniMax M2.5: 输入输出总限制 204800 tokens，预留输出 8K + system 2K
 const MAX_CONTEXT_TOKENS = 195000
@@ -145,6 +150,13 @@ class RepoAgent {
     const analyzeStart = Date.now()
     console.log(`\n🤖 Agent: 开始分析仓库 ${repoName}`)
     
+    // 初始化文件缓存
+    const fileCache = new FileCache()
+    const codePreprocessor = new CodePreprocessor({
+      maxTokens: this.analyzer?.maxFileTokens || 6000,
+      keepComments: false
+    })
+    
     // 1. 基础分析
     console.log(`  📊 分析代码结构...`)
     const analysis = this.analyzer.analyze(repoPath)
@@ -165,7 +177,7 @@ class RepoAgent {
     // 5. 分析核心模块（使用项目概览作为上下文）
     console.log(`  🔍 分析核心模块...`)
     const modulesStart = Date.now()
-    const modules = await this.analyzeModules(repoPath, analysis, pkg, overview)
+    const modules = await this.analyzeModules(repoPath, analysis, pkg, overview, fileCache, codePreprocessor)
     const durationModules = Date.now() - modulesStart
     
     // 6. 分析 API
@@ -181,7 +193,12 @@ class RepoAgent {
     // 8. 构建业务索引（业务概念 → 代码位置）
     const businessIndex = this.buildBusinessIndex(modules)
 
-    // 9. 生成完整报告
+    // 9. 代码健康度分析
+    console.log(`  🏥 分析代码健康度...`)
+    const healthAnalyzer = new HealthAnalyzer()
+    const healthAnalysis = healthAnalyzer.analyze(repoPath, { modules })
+
+    // 10. 生成完整报告
     const report = {
       repoName,
       package: pkg,
@@ -189,6 +206,7 @@ class RepoAgent {
       stats: analysis.stats,
       modules,
       businessIndex,
+      healthAnalysis,
       apis,
       apiDetails,
       dependencies: { mermaid: depsMermaid },
@@ -454,7 +472,7 @@ ${readme || '无'}
     }
   }
   
-  async analyzeModules(repoPath, analysis, pkg, projectOverview) {
+  async analyzeModules(repoPath, analysis, pkg, projectOverview, fileCache, codePreprocessor) {
     const files = analysis.files
     console.log(`  📂 开始分析 ${files.length} 个文件...`)
 
@@ -466,7 +484,7 @@ ${readme || '无'}
 
     for (const file of files) {
       pool.add(async () => {
-        const result = await this.analyzeFileWithContext(repoPath, file, pkg, projectOverview)
+        const result = await this.analyzeFileWithContext(repoPath, file, pkg, projectOverview, fileCache, codePreprocessor)
         completedCount++
         if (completedCount % 5 === 0 || completedCount === files.length) {
           console.log(`  🔍 已分析 ${completedCount}/${files.length} 个文件`)
@@ -626,10 +644,24 @@ ${readme || '无'}
    * 分析单个文件（带项目概览上下文）
    * 根据文件大小决定直接分析或分段分析
    */
-  async analyzeFileWithContext(repoPath, file, pkg, projectOverview) {
-    const fileContent = this.analyzer.readFileContent(file.fullPath)
+  async analyzeFileWithContext(repoPath, file, pkg, projectOverview, fileCache, codePreprocessor) {
+    let fileContent
+    if (fileCache && fileCache.has(file.fullPath)) {
+      fileContent = { content: fileCache.read(file.fullPath), truncated: false, totalLines: 0 }
+    } else {
+      fileContent = this.analyzer.readFileContent(file.fullPath)
+      if (fileCache) {
+        fileCache.read(file.fullPath) // Cache it
+      }
+    }
+    
     if (!fileContent?.content) {
       return { name: file.path, path: file.path, lang: file.lang, fullAnalysis: '无法读取文件内容' }
+    }
+
+    // 使用代码预处理器优化内容
+    if (codePreprocessor) {
+      fileContent.content = codePreprocessor.compress(fileContent.content)
     }
 
     const tokens = this.estimateTokens(fileContent.content)
@@ -656,59 +688,8 @@ ${readme || '无'}
    * 分析单个文件（小文件）
    */
   async analyzeSingleFile(file, content, pkg, projectOverview) {
-    const systemPrompt = `你是一位业务分析师，擅长从代码中提炼业务逻辑，并建立业务与代码的映射关系。
-
-## 项目全景背景（分析时请参考）
-${projectOverview}
-
-## 你的任务
-帮助读者从业务概念/流程出发，快速定位到实现它的代码位置。用业务语言描述，避免堆砌技术细节。
-
-## 输出格式要求
-你必须按以下 YAML 格式输出分析结果，不要输出任何其他解释文字：
-
-\`\`\`yaml
-business_tags:                    # 3-5个关键词，用于检索
-  - 标签1
-  - 标签2
-  - 标签3
-
-file_purpose:                     # 一句话说明文件的技术功能
-  用一句话说明该文件的技术功能和主要作用
-
-business_responsibility:          # 简短说明该文件在业务中的职责
-  描述该文件在业务流程中的角色
-
-functions:                        # 功能模块列表
-  - name: 函数名
-    params: 参数列表
-    description: 功能描述
-    lines: 行 X-Y                  # 标注具体行号范围
-
-business_rules:                   # 业务规则表格
-  - rule: 规则描述
-    lines: 行 X-Y                  # 标注行号范围
-    function: 实现函数名
-
-core_flow:                        # 核心流程步骤
-  - step: 1
-    meaning: 业务步骤描述
-    lines: 行 X-Y                 # 标注行号范围
-
-upstream_downstream:              # 上下游调用
-  calls:                          # 本文件调用其他模块
-    - module: XXX模块
-      lines: 行 XX
-  called_by:                      # 本文件被其他模块调用
-    - module: YYY模块
-      location: ZZZ文件
-\`\`\`
-
-注意：
-1. 严格遵循上述 YAML 格式，使用缩进表示层级
-2. 行号必须准确，格式为 行 X 或 行 X-Y
-3. 只输出 YAML 代码块，不要有其他文字说明`
-
+    const systemPrompt = PromptTemplates.getFileAnalysisTemplate()
+    
     const userMsg = `包名: ${pkg?.name || '未知'}
 业务领域: ${pkg?.description || '请根据代码推断'}
 
@@ -1400,6 +1381,13 @@ ${chunk.content}
       savedFiles.push('07-api-doc.md')
     }
 
+    // 6. 代码健康度分析
+    if (report.healthAnalysis) {
+      const healthMd = healthAnalyzer.generateReport(report.healthAnalysis, repoName)
+      fs.writeFileSync(path.join(dir, '08-health-analysis.md'), healthMd, 'utf8')
+      savedFiles.push('08-health-analysis.md')
+    }
+
     // 6. 索引 README
     const readmeMd = `# ${repoName} - 代码分析报告
 
@@ -1414,6 +1402,7 @@ ${savedFiles.filter(f => f.startsWith('01-')).map(f => `| [${f}](./${f}) | 文�
 | [02-business-index.md](./02-business-index.md) | 业务-代码索引 |
 ${savedFiles.includes('06-dependencies.md') ? '| [06-dependencies.md](./06-dependencies.md) | 依赖关系图 |' : ''}
 ${savedFiles.includes('07-api-doc.md') ? '| [07-api-doc.md](./07-api-doc.md) | API 文档 |' : ''}
+${savedFiles.includes('08-health-analysis.md') ? '| [08-health-analysis.md](./08-health-analysis.md) | 代码健康度 |' : ''}
 
 ---
 *本报告由 AI 代码分析 Agent 自动生成*
