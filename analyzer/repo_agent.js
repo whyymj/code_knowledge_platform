@@ -1383,6 +1383,7 @@ ${chunk.content}
 
     // 6. 代码健康度分析
     if (report.healthAnalysis) {
+      const healthAnalyzer = new HealthAnalyzer()
       const healthMd = healthAnalyzer.generateReport(report.healthAnalysis, repoName)
       fs.writeFileSync(path.join(dir, '08-health-analysis.md'), healthMd, 'utf8')
       savedFiles.push('08-health-analysis.md')

@@ -204,7 +204,7 @@ suggested_improvements:
    * 创建技术债分析Prompt模板
    * @returns {string} Prompt模板
    */
-  createTechDebtTemplate() {
+  createTechDebtAnalysisTemplate() {
     return `
 # 技术债识别与分析
 
