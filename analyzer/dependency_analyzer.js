@@ -89,8 +89,9 @@ function collectFiles(repoPath) {
           }
         }
       }
-    } catch {
-      // ignore
+    } catch (error) {
+      // Log error but continue scanning other directories
+      console.error(`Error scanning directory: ${dir}`, error.message)
     }
   }
   scan(repoPath)

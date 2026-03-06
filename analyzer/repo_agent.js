@@ -1,5 +1,6 @@
 const fs = require('fs')
 const path = require('path')
+const yaml = require('js-yaml')
 const LLMClient = require('../llm/client')
 const CodeAnalyzer = require('./code_analyzer')
 const SecondPassLoader = require('./second_pass_loader')
@@ -12,6 +13,109 @@ const MAX_CONTEXT_TOKENS = 195000
 const TOKENS_PER_CHAR = 0.25
 const MAX_CHARS = Math.floor(MAX_CONTEXT_TOKENS * TOKENS_PER_CHAR)
 const SYSTEM_PROMPT_RESERVE = 2000
+
+/**
+ * 错误日志记录工具
+ */
+class ErrorLogger {
+  constructor(logDir = './logs') {
+    this.logDir = logDir
+    if (!fs.existsSync(logDir)) {
+      fs.mkdirSync(logDir, { recursive: true })
+    }
+  }
+
+  logError(error, context = {}) {
+    const timestamp = new Date().toISOString()
+    const logEntry = {
+      timestamp,
+      error: {
+        message: error.message,
+        stack: error.stack,
+        code: error.code
+      },
+      context
+    }
+    
+    const logFile = path.join(this.logDir, `errors-${new Date().toISOString().split('T')[0]}.log`)
+    const logLine = JSON.stringify(logEntry) + '\n'
+    
+    try {
+      fs.appendFileSync(logFile, logLine, 'utf8')
+    } catch (e) {
+      console.error('Failed to write error log:', e.message)
+    }
+    
+    // Also log to console for immediate visibility
+    console.error(`[Error ${timestamp}] ${error.message}`, context)
+  }
+}
+
+// Initialize global error logger
+const errorLogger = new ErrorLogger()
+
+/**
+ * PromisePool - 并发控制工具类
+ * 限制同时执行的异步任务数量，支持超时机制
+ */
+class PromisePool {
+  constructor(maxConcurrent, timeout = 60000) {
+    this.maxConcurrent = maxConcurrent
+    this.timeout = timeout
+    this.running = 0
+    this.queue = []
+    this.results = []
+  }
+
+  add(fn) {
+    return new Promise((resolve, reject) => {
+      const timeoutId = setTimeout(() => {
+        reject(new Error(`Task timeout after ${this.timeout}ms`))
+      }, this.timeout)
+
+      this.queue.push({ 
+        fn: async () => {
+          // Only clear timeout when task actually starts executing
+          clearTimeout(timeoutId)
+          return await fn()
+        }, 
+        resolve, 
+        reject 
+      })
+      this.run()
+    })
+  }
+
+  run() {
+    while (this.running < this.maxConcurrent && this.queue.length > 0) {
+      this.running++
+      const { fn, resolve, reject } = this.queue.shift()
+      fn()
+        .then(result => {
+          this.results.push(result)
+          resolve(result)
+        })
+        .catch(error => reject(error))
+        .finally(() => {
+          this.running--
+          this.run()
+        })
+    }
+  }
+
+  waitForAll() {
+    return new Promise(resolve => {
+      const check = () => {
+        if (this.running === 0 && this.queue.length === 0) {
+          resolve(this.results)
+        } else {
+          setTimeout(check, 50)
+        }
+      }
+      check()
+    })
+  }
+}
 
 class RepoAgent {
   constructor(options = {}) {
@@ -58,10 +162,10 @@ class RepoAgent {
     const overview = await this.generateOverview(repoName, pkg, readme, analysis)
     const durationOverview = Date.now() - overviewStart
     
-    // 5. 分析核心模块
+    // 5. 分析核心模块（使用项目概览作为上下文）
     console.log(`  🔍 分析核心模块...`)
     const modulesStart = Date.now()
-    const modules = await this.analyzeModules(repoPath, analysis, pkg)
+    const modules = await this.analyzeModules(repoPath, analysis, pkg, overview)
     const durationModules = Date.now() - modulesStart
     
     // 6. 分析 API
@@ -136,7 +240,14 @@ class RepoAgent {
     const markerPath = path.join(reportDir, '.last-analyzed')
     try {
       fs.writeFileSync(markerPath, new Date().toISOString(), 'utf8')
-    } catch (_) {}
+    } catch (error) {
+      // Log error but don't throw - this is non-critical
+      errorLogger.logError(error, {
+        operation: '_writeLastAnalyzed',
+        reportDir,
+        markerPath
+      })
+    }
   }
 
   _buildSecondPassStatus(result) {
@@ -154,14 +265,26 @@ class RepoAgent {
     const metaPath = path.join(reportDir, 'meta.json')
     try {
       fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), 'utf8')
-    } catch (_) {}
+    } catch (error) {
+      errorLogger.logError(error, {
+        operation: '_saveMeta',
+        reportDir,
+        metaPath
+      })
+    }
     const jsonPath = path.join(reportDir, 'analysis.json')
     if (fs.existsSync(jsonPath)) {
       try {
         const report = JSON.parse(fs.readFileSync(jsonPath, 'utf8'))
         report.meta = meta
         fs.writeFileSync(jsonPath, JSON.stringify(report, null, 2), 'utf8')
-      } catch (_) {}
+      } catch (error) {
+        errorLogger.logError(error, {
+          operation: '_saveMeta_updateAnalysis',
+          reportDir,
+          jsonPath
+        })
+      }
     }
   }
 
@@ -331,27 +454,29 @@ ${readme || '无'}
     }
   }
   
-  async analyzeModules(repoPath, analysis, pkg) {
+  async analyzeModules(repoPath, analysis, pkg, projectOverview) {
     const files = analysis.files
     console.log(`  📂 开始分析 ${files.length} 个文件...`)
-    
+
+    const maxConcurrent = this.llm?.maxConcurrentAnalysis || 3
+    const timeout = this.batch?.timeoutMs || 60000
+    const pool = new PromisePool(maxConcurrent, timeout)
     const results = []
-    const chunks = this.buildChunks(files, repoPath)
-    console.log(`  📦 已分块为 ${chunks.length} 个批次`)
-    
-    const delayBetweenChunks = this.batch?.delayBetweenChunks ?? 0
-    for (let i = 0; i < chunks.length; i++) {
-      const chunk = chunks[i]
-      console.log(`  🔍 分析批次 ${i + 1}/${chunks.length} (${chunk.files.length} 个文件)`)
-      
-      const analysisResult = await this.analyzeFileChunk(repoPath, chunk, pkg)
-      results.push(...analysisResult)
-      if (delayBetweenChunks > 0 && i < chunks.length - 1) {
-        await new Promise(r => setTimeout(r, delayBetweenChunks))
-      }
+    let completedCount = 0
+
+    for (const file of files) {
+      pool.add(async () => {
+        const result = await this.analyzeFileWithContext(repoPath, file, pkg, projectOverview)
+        completedCount++
+        if (completedCount % 5 === 0 || completedCount === files.length) {
+          console.log(`  🔍 已分析 ${completedCount}/${files.length} 个文件`)
+        }
+        return result
+      }).then(result => results.push(result))
     }
 
-    return this.mergeModuleResults(results)
+    await pool.waitForAll()
+    return results
   }
   
   /** 合并同一文件的分段分析结果（大文件可能跨多个 chunk） */
@@ -497,6 +622,557 @@ ${readme || '无'}
     return chunks
   }
   
+  /**
+   * 分析单个文件（带项目概览上下文）
+   * 根据文件大小决定直接分析或分段分析
+   */
+  async analyzeFileWithContext(repoPath, file, pkg, projectOverview) {
+    const fileContent = this.analyzer.readFileContent(file.fullPath)
+    if (!fileContent?.content) {
+      return { name: file.path, path: file.path, lang: file.lang, fullAnalysis: '无法读取文件内容' }
+    }
+
+    const tokens = this.estimateTokens(fileContent.content)
+    const maxTokens = this.llm?.maxFileTokens || 6000
+
+    if (tokens <= maxTokens) {
+      // 小文件：直接分析
+      return this.analyzeSingleFile(file, fileContent.content, pkg, projectOverview)
+    } else {
+      // 大文件：拆分后分析再合并
+      return this.analyzeLargeFile(file, fileContent.content, pkg, projectOverview, maxTokens)
+    }
+  }
+
+  /**
+   * 估算文本的 token 数量
+   */
+  estimateTokens(content) {
+    // 粗略估算：1 token ≈ 4 字符（中文）或按长度比例
+    return Math.ceil(content.length * TOKENS_PER_CHAR)
+  }
+
+  /**
+   * 分析单个文件（小文件）
+   */
+  async analyzeSingleFile(file, content, pkg, projectOverview) {
+    const systemPrompt = `你是一位业务分析师，擅长从代码中提炼业务逻辑，并建立业务与代码的映射关系。
+
+## 项目全景背景（分析时请参考）
+${projectOverview}
+
+## 你的任务
+帮助读者从业务概念/流程出发，快速定位到实现它的代码位置。用业务语言描述，避免堆砌技术细节。
+
+## 输出格式要求
+你必须按以下 YAML 格式输出分析结果，不要输出任何其他解释文字：
+
+\`\`\`yaml
+business_tags:                    # 3-5个关键词，用于检索
+  - 标签1
+  - 标签2
+  - 标签3
+
+file_purpose:                     # 一句话说明文件的技术功能
+  用一句话说明该文件的技术功能和主要作用
+
+business_responsibility:          # 简短说明该文件在业务中的职责
+  描述该文件在业务流程中的角色
+
+functions:                        # 功能模块列表
+  - name: 函数名
+    params: 参数列表
+    description: 功能描述
+    lines: 行 X-Y                  # 标注具体行号范围
+
+business_rules:                   # 业务规则表格
+  - rule: 规则描述
+    lines: 行 X-Y                  # 标注行号范围
+    function: 实现函数名
+
+core_flow:                        # 核心流程步骤
+  - step: 1
+    meaning: 业务步骤描述
+    lines: 行 X-Y                 # 标注行号范围
+
+upstream_downstream:              # 上下游调用
+  calls:                          # 本文件调用其他模块
+    - module: XXX模块
+      lines: 行 XX
+  called_by:                      # 本文件被其他模块调用
+    - module: YYY模块
+      location: ZZZ文件
+\`\`\`
+
+注意：
+1. 严格遵循上述 YAML 格式，使用缩进表示层级
+2. 行号必须准确，格式为 行 X 或 行 X-Y
+3. 只输出 YAML 代码块，不要有其他文字说明`
+
+    const userMsg = `包名: ${pkg?.name || '未知'}
+业务领域: ${pkg?.description || '请根据代码推断'}
+
+文件路径: ${file.path}
+语言: ${file.lang}
+
+代码内容:
+\`\`\`${file.lang}
+${content}
+\`\`\`
+
+请分析以上文件，按 YAML 格式输出。`
+
+    try {
+      const response = await this.llm.chatWithSystem(systemPrompt, userMsg, { max_tokens: 3000 })
+      
+      // 解析 YAML 响应
+      const parsed = this.parseYamlResponse(response)
+      
+      return { 
+        name: file.path, 
+        path: file.path, 
+        lang: file.lang, 
+        fullAnalysis: this.formatYamlToMarkdown(parsed, file.path),  // 转换为 Markdown 用于显示
+        yamlData: parsed  // 原始结构化数据
+      }
+    } catch (e) {
+      return { 
+        name: file.path, 
+        path: file.path, 
+        lang: file.lang, 
+        fullAnalysis: `分析失败: ${e.message}`,
+        yamlData: null
+      }
+    }
+  }
+
+  /**
+   * 解析 YAML 响应，提取并解析 YAML 块
+   */
+  parseYamlResponse(response) {
+    try {
+      // 提取 YAML 块
+      const yamlMatch = response.match(/```yaml\n([\s\S]*?)\n```/) ||
+                       response.match(/```\n([\s\S]*?)\n```/) ||
+                       [null, response]
+      const yamlContent = yamlMatch[1].trim()
+      
+      // 解析为对象
+      return yaml.load(yamlContent)
+    } catch (e) {
+      // 解析失败，返回原始文本包装的对象
+      return {
+        business_tags: [],
+        file_purpose: '解析失败',
+        business_responsibility: '',
+        functions: [],
+        business_rules: [],
+        core_flow: [],
+        upstream_downstream: { calls: [], called_by: [] },
+        _raw: response,
+        _parseError: e.message
+      }
+    }
+  }
+
+  /**
+   * 将 YAML 数据格式化为 Markdown 用于显示
+   */
+  formatYamlToMarkdown(data, filePath) {
+    if (!data || data._parseError) {
+      return data?._raw || '解析失败'
+    }
+
+    const sections = []
+    
+    // 1. 业务标签
+    if (data.business_tags?.length > 0) {
+      sections.push(`### 1. 业务标签\n${data.business_tags.map(t => `- ${t}`).join('\n')}`)
+    }
+    
+    // 2. 文件功能说明
+    if (data.file_purpose) {
+      sections.push(`### 2. 文件功能说明\n${data.file_purpose}`)
+    }
+    
+    // 3. 业务职责
+    if (data.business_responsibility) {
+      sections.push(`### 3. 业务职责\n${data.business_responsibility}`)
+    }
+    
+    // 4. 功能模块说明
+    if (data.functions?.length > 0) {
+      const funcTable = data.functions.map(f => 
+        `| \`${f.name}(${f.params || ''})\` | ${f.description || ''} | ${f.lines || ''} |`
+      ).join('\n')
+      sections.push(`### 4. 功能模块说明\n\n| 函数 | 描述 | 行号 |\n|------|------|------|\n${funcTable}`)
+    }
+    
+    // 5. 业务规则
+    if (data.business_rules?.length > 0) {
+      const ruleTable = data.business_rules.map(r => 
+        `| ${r.rule || ''} | ${r.lines || ''} | ${r.function || ''} |`
+      ).join('\n')
+      sections.push(`### 5. 业务规则与代码位置\n\n| 业务规则 | 行号 | 实现函数 |\n|----------|------|----------|\n${ruleTable}`)
+    }
+    
+    // 6. 核心流程
+    if (data.core_flow?.length > 0) {
+      const flowTable = data.core_flow.map(f => 
+        `| ${f.step || ''} | ${f.meaning || ''} | ${f.lines || ''} |`
+      ).join('\n')
+      sections.push(`### 6. 核心流程与代码位置\n\n| 步骤 | 业务含义 | 行号 |\n|------|----------|------|\n${flowTable}`)
+    }
+    
+    // 7. 上下游调用
+    const upstream = data.upstream_downstream
+    if (upstream && (upstream.calls?.length > 0 || upstream.called_by?.length > 0)) {
+      let upstreamMd = '### 7. 上下游调用\n'
+      if (upstream.calls?.length > 0) {
+        upstreamMd += '\n**调用其他模块：**\n' + 
+          upstream.calls.map(c => `- 调用 ${c.module || ''}：${c.lines || ''}`).join('\n')
+      }
+      if (upstream.called_by?.length > 0) {
+        upstreamMd += '\n\n**被其他模块调用：**\n' + 
+          upstream.called_by.map(c => `- 被 ${c.module || ''} 调用：在 ${c.location || ''} 中`).join('\n')
+      }
+      sections.push(upstreamMd)
+    }
+    
+    return sections.join('\n\n---\n\n')
+  }
+
+  /**
+   * 分析大文件（分段分析后合并）
+   */
+  async analyzeLargeFile(file, content, pkg, projectOverview, maxTokens) {
+    // 1. 拆分为多个段
+    const segments = this.splitFileByTokens(content, maxTokens)
+    console.log(`    📄 大文件拆分: ${file.path} → ${segments.length} 段`)
+
+    // 2. 串行分析各段（带上下文传递）
+    const segmentResults = []
+    let previousContext = null  // 前一段的上下文
+
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i]
+      console.log(`      🔍 分析第 ${i + 1}/${segments.length} 段 (行 ${seg.startLine}-${seg.startLine + seg.lines - 1})`)
+      
+      const result = await this.analyzeFileSegment(
+        file, seg, i + 1, segments.length, pkg, projectOverview, previousContext
+      )
+      segmentResults.push(result)
+      
+      // 提取本段上下文，传递给下一段
+      previousContext = this.extractSegmentContext(result, i + 1)
+    }
+
+    // 3. 合并结果
+    const mergedResult = await this.mergeSegmentResults(file, segmentResults, projectOverview)
+
+    return { 
+      name: file.path, 
+      path: file.path, 
+      lang: file.lang, 
+      fullAnalysis: mergedResult.fullAnalysis,
+      yamlData: mergedResult.yamlData
+    }
+  }
+
+  /**
+   * 从分段分析结果中提取关键上下文信息，传递给下一段
+   */
+  extractSegmentContext(segmentResult, segmentIndex) {
+    const data = segmentResult.data
+    if (!data) return null
+
+    // 提取关键信息作为上下文
+    const context = {
+      segmentIndex,
+      summary: data.segment_summary || '',
+      functions: (data.functions || []).map(f => ({
+        name: f.name,
+        description: f.description?.slice(0, 100)  // 限制长度
+      })),
+      businessTags: data.business_tags || [],
+      lastFunction: data.functions?.length > 0 
+        ? data.functions[data.functions.length - 1].name 
+        : null
+    }
+
+    return context
+  }
+
+  /**
+   * 分析文件的单个分段
+   * @param {object} previousContext - 前一段的上下文信息（第2段及以后传入）
+   */
+  async analyzeFileSegment(file, segment, segmentIndex, totalSegments, pkg, projectOverview, previousContext = null) {
+    // 构建上下文提示
+    let contextPrompt = ''
+    if (previousContext) {
+      const funcList = previousContext.functions?.map(f => `- ${f.name}: ${f.description}`).join('\n') || '无'
+      contextPrompt = `
+## 前文概况（这是第${segmentIndex}段，前面已有分析）
+前一段（第${previousContext.segmentIndex}段）的关键信息：
+- 前文概述：${previousContext.summary || '未提供'}
+- 前文业务标签：${previousContext.businessTags?.join('、') || '无'}
+- 前文主要函数：
+${funcList}
+- 前文结束位置：${previousContext.lastFunction || '未知'}
+
+**分析提示**：本段代码是文件的后续部分，可能与前文有关联（如被前文函数调用、或调用前文函数、或延续前文的业务逻辑）。请在分析时考虑这种关联性。
+`
+    }
+
+    const systemPrompt = `你是一位业务分析师，擅长从代码中提炼业务逻辑。
+
+## 项目全景背景（分析时请参考）
+${projectOverview}
+${contextPrompt}
+
+## 你的任务
+这是大文件的分段分析（第 ${segmentIndex}/${totalSegments} 段，行 ${segment.startLine}-${segment.startLine + segment.lines - 1}）。
+请分析这段代码的业务逻辑，按 YAML 格式输出：
+
+\`\`\`yaml
+business_tags:                    # 本段涉及的关键词（3-5个）
+  - 标签1
+  - 标签2
+
+segment_summary:                  # 本段功能概述（一句话概括）
+  简要描述本段代码的主要功能
+
+functions:                        # 本段中的函数列表
+  - name: 函数名
+    description: 功能描述
+    lines: 行 X-Y                  # 相对于整个文件的绝对行号
+
+business_rules:                   # 业务规则
+  - rule: 规则描述
+    lines: 行 X-Y
+    function: 实现函数名
+
+core_flow:                        # 核心流程
+  - step: 1
+    meaning: 业务步骤描述
+    lines: 行 X-Y
+
+context_notes:                    # 上下文关联说明（可选）
+  说明本段与前文的关联，如"本段函数X被前文函数Y调用"或"本段延续前文的数据处理逻辑"
+\`\`\`
+
+注意：
+1. 严格遵循 YAML 格式，使用缩进
+2. 行号是相对于整个文件的绝对行号（从 ${segment.startLine} 开始）
+3. 如果是后续段，请在 context_notes 中说明与前文的关联
+4. 只输出 YAML 代码块，不要有其他文字`
+
+    const userMsg = `文件路径: ${file.path} (第 ${segmentIndex}/${totalSegments} 段)
+包名: ${pkg?.name || '未知'}
+
+代码内容 (行 ${segment.startLine} 开始):
+\`\`\`${file.lang}
+${segment.content}
+\`\`\`
+
+请分析以上代码段，按 YAML 格式输出。`
+
+    try {
+      const response = await this.llm.chatWithSystem(systemPrompt, userMsg, { max_tokens: 2000 })
+      // 解析 YAML 并返回结构化数据
+      const parsed = this.parseYamlResponse(response)
+      return { yaml: response, data: parsed }
+    } catch (e) {
+      return { yaml: `第 ${segmentIndex} 段分析失败: ${e.message}`, data: null }
+    }
+  }
+
+  /**
+   * 按 token 数量拆分文件内容
+   */
+  splitFileByTokens(content, maxTokens) {
+    const lines = content.split('\n')
+    const maxChars = Math.floor(maxTokens / TOKENS_PER_CHAR)
+
+    const segments = []
+    let currentSegment = []
+    let currentChars = 0
+    let currentStartLine = 1
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]
+      const lineChars = line.length + 1
+
+      if (currentChars + lineChars > maxChars && currentSegment.length > 0) {
+        segments.push({
+          content: currentSegment.join('\n'),
+          startLine: currentStartLine,
+          lines: currentSegment.length
+        })
+        currentStartLine += currentSegment.length
+        currentSegment = []
+        currentChars = 0
+      }
+
+      currentSegment.push(line)
+      currentChars += lineChars
+    }
+
+    if (currentSegment.length > 0) {
+      segments.push({
+        content: currentSegment.join('\n'),
+        startLine: currentStartLine,
+        lines: currentSegment.length
+      })
+    }
+
+    return segments
+  }
+
+  /**
+   * 合并分段分析结果
+   */
+  async mergeSegmentResults(file, segmentResults, projectOverview) {
+    // 提取各段的数据
+    const segmentDataList = segmentResults.map(r => r.data).filter(Boolean)
+    
+    // 如果只有一段或有数据的一段
+    if (segmentDataList.length === 1) {
+      const yamlData = segmentDataList[0]
+      return {
+        fullAnalysis: this.formatYamlToMarkdown(yamlData, file.path),
+        yamlData: yamlData
+      }
+    }
+    if (segmentDataList.length === 0) {
+      // 没有解析成功的数据，拼接原始文本
+      const rawMarkdown = `# ${file.path}\n\n## 分段分析结果\n\n${segmentResults.map((r, i) => `### 段 ${i + 1}\n${r.yaml || r}`).join('\n\n---\n\n')}`
+      return {
+        fullAnalysis: rawMarkdown,
+        yamlData: null
+      }
+    }
+
+    // 多段时，使用 LLM 合并为一个完整分析
+    const combinedSystem = `你是一位技术文档整理专家。以下是一个文件的分段 YAML 分析结果，请整合为一个完整的 YAML 分析报告。
+
+## 项目全景背景
+${projectOverview}
+
+## 合并要求
+1. 统一业务标签（去重、分类）
+2. 合并功能模块说明（去除重复）
+3. 整理业务规则表格（标注完整行号范围）
+4. 整合核心流程步骤（按顺序编号）
+5. 保持 YAML 格式规范
+
+## 输出格式
+\`\`\`yaml
+business_tags:
+  - 标签1
+  - 标签2
+
+file_purpose: 文件功能说明
+
+business_responsibility: 业务职责
+
+functions:
+  - name: 函数名
+    params: 参数
+    description: 功能描述
+    lines: 行 X-Y
+
+business_rules:
+  - rule: 规则描述
+    lines: 行 X-Y
+    function: 函数名
+
+core_flow:
+  - step: 1
+    meaning: 业务步骤
+    lines: 行 X-Y
+
+upstream_downstream:
+  calls: []
+  called_by: []
+\`\`\`
+
+只输出 YAML 代码块，不要有其他文字。`
+
+    const combinedUser = `文件: ${file.path}
+语言: ${file.lang}
+
+各段 YAML 数据:
+${segmentDataList.map((data, i) => `\n--- 段 ${i + 1} ---\n${yaml.dump(data)}`).join('')}
+
+请整合以上数据，输出统一的 YAML 格式分析报告。`
+
+    try {
+      const response = await this.llm.chatWithSystem(combinedSystem, combinedUser, { max_tokens: 4000 })
+      const parsed = this.parseYamlResponse(response)
+      return {
+        fullAnalysis: this.formatYamlToMarkdown(parsed, file.path),
+        yamlData: parsed
+      }
+    } catch (e) {
+      // 如果合并失败，尝试手动合并数据
+      const merged = this.manualMergeSegmentData(segmentDataList)
+      return {
+        fullAnalysis: this.formatYamlToMarkdown(merged, file.path),
+        yamlData: merged
+      }
+    }
+  }
+
+  /**
+   * 手动合并分段数据（当 LLM 合并失败时使用）
+   */
+  manualMergeSegmentData(segmentDataList) {
+    const merged = {
+      business_tags: [],
+      file_purpose: '',
+      business_responsibility: '',
+      functions: [],
+      business_rules: [],
+      core_flow: [],
+      upstream_downstream: { calls: [], called_by: [] }
+    }
+
+    const tagSet = new Set()
+    
+    for (const data of segmentDataList) {
+      // 合并标签（去重）
+      if (data.business_tags) {
+        data.business_tags.forEach(t => tagSet.add(t))
+      }
+      
+      // 使用第一个非空的文件用途和职责
+      if (!merged.file_purpose && data.file_purpose) {
+        merged.file_purpose = data.file_purpose
+      }
+      if (!merged.business_responsibility && data.business_responsibility) {
+        merged.business_responsibility = data.business_responsibility
+      }
+      
+      // 合并函数、规则、流程
+      if (data.functions) merged.functions.push(...data.functions)
+      if (data.business_rules) merged.business_rules.push(...data.business_rules)
+      if (data.core_flow) merged.core_flow.push(...data.core_flow)
+      
+      // 合并上下游
+      if (data.upstream_downstream?.calls) {
+        merged.upstream_downstream.calls.push(...data.upstream_downstream.calls)
+      }
+      if (data.upstream_downstream?.called_by) {
+        merged.upstream_downstream.called_by.push(...data.upstream_downstream.called_by)
+      }
+    }
+
+    merged.business_tags = Array.from(tagSet)
+    return merged
+  }
+
   async analyzeFileChunk(repoPath, chunk, pkg) {
     const systemPrompt = `你是一位业务分析师，擅长从代码中提炼业务逻辑，并建立业务与代码的映射关系。
 
@@ -898,4 +1574,8 @@ ${Object.keys(report.package.dependencies || {}).slice(0, 15).map(d => `- ${d}`)
   }
 }
 
-module.exports = RepoAgent
+module.exports = {
+  RepoAgent,
+  PromisePool,
+  ErrorLogger
+}

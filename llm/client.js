@@ -18,10 +18,10 @@ const DEFAULT_PROVIDER = 'minimax'
 
 const PROVIDERS = {
   minimax: {
-    apiKey: 'sk-cp-rFXUIztO-7RynGa2zjRQQJXGUkBp2X0rWi79rYGx4iQsJNcDOSpxl7p8tpPamyil3vvTjLidDD8wVnDCyeHmZqx9doGfd5jI2HpPqSAXfTmyDkpT7oTJpX4',
+    apiKey: process.env.MINIMAX_API_KEY || '',
     baseUrl: 'https://api.minimax.chat/v1',
     model: 'MiniMax-M2.5',
-    groupId: 'gp-cp-rFXUIztO-7RynGa2zjRQQJXGUkBp2X',
+    groupId: process.env.MINIMAX_GROUP_ID || '',
   }
 }
 

@@ -48,14 +48,17 @@ module.exports = {
   // LLM 配置 (Minimax)
   llm: {
     provider: 'minimax',
-    model: 'MiniMax-M2.5'
+    model: 'MiniMax-M2.5',
+    maxConcurrentAnalysis: 3,   // 并发分析文件数
+    maxFileTokens: 6000         // 单文件 token 上限（超过则拆分）
   },
 
   // 批量分析防卡顿
   batch: {
     delayBetweenRepos: 2000,   // 仓库间延迟 ms，让 CPU/内存释放
     delayBetweenChunks: 500,   // 首轮 chunk 间延迟 ms
-    skipRecentHours: 24        // 24 小时内已分析的仓库跳过，0 表示不跳过
+    skipRecentHours: 24,       // 24 小时内已分析的仓库跳过，0 表示不跳过
+    timeoutMs: 60000           // 任务超时时间 ms
   },
 
   // 二轮分析：基于首轮报告做深度分析（流程、风险、优化）

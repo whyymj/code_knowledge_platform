@@ -1,0 +1,13 @@
+{
+  "name": "aigc_lowcode",
+  "path": "/Users/wuhao/Desktop/smzdm/aigc_lowcode",
+  "remote": "https://gitlab-team.zdm.net/fe/aigc_lowcode.git",
+  "domain": "低代码/AIGC",
+  "type": "应用",
+  "language": "JavaScript/TypeScript",
+  "framework": "Vue3",
+  "buildTool": "Vite",
+  "version": "1.0.0",
+  "description": "AIGC Lowcode Monorepo",
+  "scannedAt": "2026-03-05T10:38:42.927Z"
+}

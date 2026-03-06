@@ -10,9 +10,17 @@
     "scan:analyze": "node scanner/index.js . --analyze",
     "analyze:one": "node scripts/analyze-one.js",
     "batch:second-pass": "node scripts/batch-second-pass.js --all",
-    "batch:second-pass:dry": "node scripts/batch-second-pass.js --dry-run"
+    "batch:second-pass:dry": "node scripts/batch-second-pass.js --dry-run",
+    "benchmark": "node tests/performance.test.js",
+    "coverage": "node --test --coverage tests/",
+    "integration-test": "node tests/integration/final_acceptance.js"
   },
   "dependencies": {
-    "sqlite3": "^5.1.7"
+    "js-yaml": "^4.1.1",
+    "sqlite3": "^5.1.7",
+    "tiktoken": "^1.0.12"
+  },
+  "devDependencies": {
+    "ajv": "^8.12.0"
   }
 }
