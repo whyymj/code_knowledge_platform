@@ -1,38 +1,28 @@
 #!/usr/bin/env node
 /**
- * LLM 调用模块 - 使用 Minimax 进行代码分析
- * 
- * 支持功能:
- * - 代码逻辑分析
- * - 模块功能说明
- * - 代码解读
+ * LLM 调用模块 - MiniMax 大模型
  */
 
-const fs = require('fs')
-const path = require('path')
+try {
+  require('dotenv').config({ override: true })
+} catch (e) {
+  // dotenv 可能未安装，忽略
+}
+
 const https = require('https')
 const http = require('http')
 
 const DEFAULT_MODEL = 'MiniMax-M2.5'
-const DEFAULT_PROVIDER = 'minimax'
-
-const PROVIDERS = {
-  minimax: {
-    apiKey: process.env.MINIMAX_API_KEY || '',
-    baseUrl: 'https://api.minimax.chat/v1',
-    model: 'MiniMax-M2.5',
-    groupId: process.env.MINIMAX_GROUP_ID || '',
-  }
-}
+const DEFAULT_BASE_URL = 'https://api.minimax.chat'
 
 class LLMClient {
   constructor(options = {}) {
-    this.provider = options.provider || DEFAULT_PROVIDER
-    this.config = PROVIDERS[this.provider]
-    this.model = options.model || this.config.model
-    this.apiKey = options.apiKey || this.config.apiKey
-    this.groupId = options.groupId || this.config.groupId
-    this.baseUrl = options.baseUrl || this.config.baseUrl
+    // 强制使用 MiniMax，忽略所有其他环境变量
+    // 优先使用传入的参数或 MINIMAX_MODEL 环境变量
+    this.apiKey = options.apiKey || process.env.MINIMAX_API_KEY || ''
+    this.baseUrl = options.baseUrl || process.env.MINIMAX_BASE_URL || DEFAULT_BASE_URL
+    this.model = options.model || process.env.MINIMAX_MODEL || DEFAULT_MODEL
+    this.groupId = options.groupId || process.env.MINIMAX_GROUP_ID || ''
   }
   
   async chat(messages, options = {}) {
@@ -44,7 +34,7 @@ class LLMClient {
       stream: false
     }
     
-    return this.request('/text/chatcompletion_v2', payload)
+    return this.request('/v1/text/chatcompletion_v2', payload)
   }
   
   async chatWithSystem(system, userMsg, options = {}) {
@@ -58,28 +48,28 @@ class LLMClient {
     return new Promise((resolve, reject) => {
       const url = new URL(endpoint, this.baseUrl)
       
-      // 确保路径正确
-      const fullPath = url.pathname.includes('/v1/') ? url.pathname : `/v1${url.pathname}`
+      const headers = {
+        'Authorization': `Bearer ${this.apiKey}`,
+        'Content-Type': 'application/json',
+        'Accept': 'application/json'
+      }
+      
+      if (this.groupId) {
+        headers['GroupId'] = this.groupId
+      }
       
       const options = {
         hostname: url.hostname,
         port: url.port || (url.protocol === 'https:' ? 443 : 80),
-        path: fullPath,
+        path: url.pathname,
         method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${this.apiKey}`,
-          'Content-Type': 'application/json',
-          'Accept': 'application/json'
-        }
-      }
-      
-      if (this.groupId && this.provider === 'minimax') {
-        options.headers['Minimax-Group-ID'] = this.groupId
+        headers: headers
       }
       
       const protocol = url.protocol === 'https:' ? https : http
       const req = protocol.request(options, (res) => {
         let data = ''
+        
         res.on('data', chunk => data += chunk)
         res.on('end', () => {
           try {
@@ -101,6 +91,19 @@ class LLMClient {
       req.write(JSON.stringify(payload))
       req.end()
     })
+  }
+  
+  static getSupportedProviders() {
+    return ['minimax']
+  }
+  
+  static getProviderConfig(provider) {
+    return {
+      apiKey: process.env.MINIMAX_API_KEY || '',
+      baseUrl: process.env.MINIMAX_BASE_URL || DEFAULT_BASE_URL,
+      model: process.env.MINIMAX_MODEL || DEFAULT_MODEL,
+      groupId: process.env.MINIMAX_GROUP_ID || ''
+    }
   }
 }
 

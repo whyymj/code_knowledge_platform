@@ -45,10 +45,12 @@ module.exports = {
     splitReport: 'section'  // false=单文件 | 'section'=按章节拆分 | 'section-by-dir'=按目录拆分
   },
   
-  // LLM 配置 (Minimax)
+  // LLM 配置 - 仅使用 MiniMax
   llm: {
-    provider: 'minimax',
-    model: 'MiniMax-M2.5',
+    model: process.env.MINIMAX_MODEL || 'MiniMax-M2.5',
+    apiKey: process.env.MINIMAX_API_KEY,
+    baseUrl: process.env.MINIMAX_BASE_URL || 'https://api.minimax.chat',
+    groupId: process.env.MINIMAX_GROUP_ID,
     maxConcurrentAnalysis: 3,   // 并发分析文件数
     maxFileTokens: 6000         // 单文件 token 上限（超过则拆分）
   },

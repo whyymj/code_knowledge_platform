@@ -8,7 +8,8 @@
 
 const path = require('path')
 const config = require('../config')
-const RepoAgent = require('../analyzer/repo_agent')
+const RepoAgentModule = require('../analyzer/repo_agent')
+const RepoAgent = RepoAgentModule.RepoAgent
 
 const args = process.argv.slice(2)
 const posArgs = args.filter(a => !a.startsWith('-'))

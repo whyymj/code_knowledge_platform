@@ -1,10 +1,11 @@
 {
   "name": "code-knowledge-platform",
-  "version": "1.0.0",
-  "description": "企业代码知识治理平台 - 扫描器",
+  "version": "2.0.0",
+  "description": "企业代码知识治理平台 - 支持多种 LLM Provider",
   "main": "scanner/index.js",
   "scripts": {
     "test": "node --test tests/",
+    "test:llm": "node tests/test-llm-provider.js",
     "scan": "node scanner/index.js",
     "scan:prod": "node scanner/index.js /path/to/prod",
     "scan:analyze": "node scanner/index.js . --analyze",
@@ -16,6 +17,7 @@
     "integration-test": "node tests/integration/final_acceptance.js"
   },
   "dependencies": {
+    "dotenv": "^16.4.5",
     "js-yaml": "^4.1.1",
     "sqlite3": "^5.1.7",
     "tiktoken": "^1.0.12"

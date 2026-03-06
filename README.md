@@ -1,8 +1,8 @@
 # 代码知识治理平台 - 功能说明与架构设计
 
-> **版本**: v1.0  
-> **日期**: 2026-03-05  
-> **状态**: 基础功能已完成
+> **版本**: v2.0  
+> **日期**: 2026-03-06  
+> **状态**: 基础功能已完成，支持多种 LLM Provider
 
 ---
 
@@ -331,7 +331,43 @@ cat output/reports/inventory.md
 
 ## 6. 配置说明
 
-### 6.1 config.js
+### 6.1 环境变量配置
+
+项目支持多种 LLM Provider，通过环境变量配置：
+
+```bash
+# 复制配置模板
+cp .env.example .env
+
+# 编辑 .env 文件，配置你的 LLM Provider
+```
+
+**支持的 Provider**:
+- **OpenAI**: GPT-4, GPT-3.5 等 (默认)
+- **Anthropic**: Claude 3.5 Sonnet 等
+- **Minimax**: MiniMax-M2.5 等
+- **Custom**: OpenAI 兼容接口 (Ollama, LocalAI, vLLM 等)
+
+**快速配置示例**:
+
+```bash
+# OpenAI (推荐)
+LLM_PROVIDER=openai
+OPENAI_API_KEY=sk-xxxxx
+
+# 或 Anthropic Claude
+LLM_PROVIDER=anthropic
+ANTHROPIC_API_KEY=sk-ant-xxxxx
+
+# 或本地 Ollama
+LLM_PROVIDER=custom
+CUSTOM_BASE_URL=http://localhost:11434/v1
+CUSTOM_MODEL=llama2
+```
+
+详细配置请参考: [docs/llm-providers.md](./docs/llm-providers.md)
+
+### 6.2 config.js
 
 ```javascript
 module.exports = {
@@ -350,16 +386,27 @@ module.exports = {
   // 数据库
   db: { path: './output/repos.db' },
   
-  // AI 分析
-  llm: { model: 'abab6.5s-chat' }
+  // LLM 配置 (支持多个 Provider)
+  llm: {
+    provider: 'openai', // 可通过环境变量 LLM_PROVIDER 配置
+    model: undefined,  // 不设置则使用 provider 默认模型
+    // 详细配置请参考 docs/llm-providers.md
+  }
 }
 ```
 
-### 6.2 LLM 配置
+### 6.3 测试 LLM 连接
 
-当前使用 Minimax API:
-- 模型: `abab6.5s-chat`
-- API Key: 内置配置 (需有效)
+```bash
+# 测试 OpenAI 连接
+npm run test:llm openai
+
+# 测试 Anthropic 连接
+npm run test:llm anthropic
+
+# 测试本地 Ollama
+npm run test:llm custom
+```
 
 ---
 

@@ -19,7 +19,8 @@ const Classifier = require('./classifier')
 const JsExtractor = require('../extractors/js_extractor')
 const FileStorage = require('../storage/file_storage')
 const ReportGenerator = require('../storage/report')
-const RepoAgent = require('../analyzer/repo_agent')
+const RepoAgentModule = require('../analyzer/repo_agent')
+const RepoAgent = RepoAgentModule.RepoAgent
 
 const args = process.argv.slice(2)
 const posArgs = args.filter(a => !a.startsWith('-'))
