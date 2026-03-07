@@ -1,16 +1,23 @@
 #!/usr/bin/env node
 /**
  * 仓库扫描器 + AI 分析器 - 主入口
- * 
+ *
  * 功能:
  * 1. 扫描 GitLab Team 仓库
  * 2. 提取元数据
  * 3. 使用 LLM 分析代码逻辑
  * 4. 生成详细文档
- * 
- * 用法: 
- *   node scanner/index.js [root_path]        # 仅扫描
- *   node scanner/index.js [root_path] --analyze  # 扫描+分析
+ *
+ * 用法:
+ *   node scanner/index.js [root_path]                          # 仅扫描
+ *   node scanner/index.js [root_path] --analyze                 # 扫描+分析（所有报告）
+ *   node scanner/index.js [root_path] --analyze --fast          # 快速模式（仅概述+文件分析）
+ *   node scanner/index.js [root_path] --analyze --no-risk       # 跳过风险分析
+ *   node scanner/index.js [root_path] --analyze --no-health     # 跳过健康度报告
+ *   node scanner/index.js [root_path] --analyze --no-flow       # 跳过流程分析
+ *   node scanner/index.js [root_path] --analyze --no-opt        # 跳过优化建议
+ *   node scanner/index.js [root_path] --analyze --no-deps       # 跳过依赖关系图
+ *   node scanner/index.js [root_path] --analyze --no-business   # 跳过业务索引
  */
 
 const config = require('../config')
@@ -29,11 +36,41 @@ const skipSecondPass = args.includes('--skip-second-pass') || args.includes('-S'
 const dryRun = args.includes('--dry-run') || args.includes('-n')
 const force = args.includes('--force') || args.includes('-f')
 const incremental = args.includes('--incremental') || args.includes('-i')
+const fastMode = args.includes('--fast') || args.includes('-F')
+const skipHealth = args.includes('--no-health')
+const skipRisk = args.includes('--no-risk')
+const skipFlow = args.includes('--no-flow')
+const skipOpt = args.includes('--no-opt')
+const skipDeps = args.includes('--no-deps')
+const skipBusiness = args.includes('--no-business')
 const dimIdx = args.findIndex(a => a === '--dimensions' || a === '-d')
 const dimensions = dimIdx >= 0 && args[dimIdx + 1]
   ? args[dimIdx + 1].split(',').map(s => s.trim()).filter(Boolean)
   : (args.find(a => a.startsWith('--dimensions='))?.split('=')[1]?.split(',').map(s => s.trim()).filter(Boolean) || null)
 const rootPath = posArgs[0] || config.root
+
+// 应用命令行参数到配置
+if (fastMode) {
+  config.reports.fastMode = true
+}
+if (skipHealth) {
+  config.reports.healthAnalysis = false
+}
+if (skipRisk) {
+  config.reports.riskAnalysis = false
+}
+if (skipFlow) {
+  config.reports.flowAnalysis = false
+}
+if (skipOpt) {
+  config.reports.optimization = false
+}
+if (skipDeps) {
+  config.reports.dependencies = false
+}
+if (skipBusiness) {
+  config.reports.businessIndex = false
+}
 
 async function main() {
   console.log('='.repeat(60))
@@ -79,9 +116,26 @@ async function main() {
       llm: config.llm,
       secondPass,
       batch: config.batch,
-      concurrent: 2
+      concurrent: 2,
+      reports: config.reports
     })
     console.log('✓ AI 分析 Agent 已初始化')
+
+    // 显示启用的报告
+    const enabledReports = []
+    if (config.reports?.fastMode) {
+      console.log('✓ 快速模式：仅生成核心报告（概述 + 文件分析）')
+    } else {
+      if (config.reports?.flowAnalysis) enabledReports.push('流程分析')
+      if (config.reports?.riskAnalysis) enabledReports.push('风险分析')
+      if (config.reports?.optimization) enabledReports.push('优化建议')
+      if (config.reports?.dependencies) enabledReports.push('依赖关系')
+      if (config.reports?.healthAnalysis) enabledReports.push('健康度')
+      if (config.reports?.businessIndex) enabledReports.push('业务索引')
+      if (enabledReports.length) {
+        console.log(`✓ 启用报告: ${enabledReports.join(', ')}`)
+      }
+    }
   }
   
   if (dryRun) {
@@ -96,19 +150,19 @@ async function main() {
   let failed = 0
   let analyzed = 0
   let skipped = 0
-  
+
   for (let i = 0; i < repos.length; i++) {
     const repo = repos[i]
     const progress = `[${i + 1}/${repos.length}]`
-    
+
     try {
       // 元数据提取
       const meta = jsExtractor.extract(repo.path) || {}
-      
+
       // 分类
       const domain = classifier.classifyDomain(repo.name)
       const type = classifier.classifyType(repo.name, meta.language)
-      
+
       // 合并数据
       const repoData = {
         name: repo.name,
@@ -123,31 +177,39 @@ async function main() {
         description: meta.description,
         readme: meta.readme
       }
-      
+
       // 存入数据库
       await storage.saveRepo(repoData)
       success++
-      
+
       console.log(`  ${progress} ${repo.name} -> ${domain} / ${meta.framework || 'N/A'}`)
-      
+
       // AI 分析
       if (doAnalyze && agent) {
         try {
+          console.log(`  ${progress} 🔍 开始 AI 分析...`)
           const result = await agent.analyze(repo.path, repo.name, { force, incremental })
           if (result !== null) analyzed++
           else skipped++
           const delay = config.batch?.delayBetweenRepos ?? 0
           if (delay > 0 && i < repos.length - 1) {
+            console.log(`  ${progress} ⏱️ 等待 ${delay}ms 后继续...`)
             await new Promise(r => setTimeout(r, delay))
           }
         } catch (e) {
-          console.error(`     ⚠️ 分析失败: ${e.message}`)
+          console.error(`  ${progress} ❌ 分析失败: ${e.message}`)
         }
       }
-      
+
     } catch (err) {
       failed++
       console.error(`  ${progress} ERROR: ${repo.name}: ${err.message}`)
+    }
+
+    // 显示整体进度
+    if (doAnalyze && (i + 1) % 5 === 0) {
+      const percent = Math.floor(((i + 1) / repos.length) * 100)
+      console.log(`  📊 整体进度: ${percent}% (${i + 1}/${repos.length} 仓库)`)
     }
   }
   

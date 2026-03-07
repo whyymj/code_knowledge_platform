@@ -17,8 +17,10 @@
     "integration-test": "node tests/integration/final_acceptance.js"
   },
   "dependencies": {
+    "chalk": "^4.1.2",
     "dotenv": "^16.4.5",
     "js-yaml": "^4.1.1",
+    "ora": "^5.4.1",
     "sqlite3": "^5.1.7",
     "tiktoken": "^1.0.12"
   },

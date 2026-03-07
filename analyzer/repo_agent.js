@@ -12,6 +12,7 @@ const CodePreprocessor = require('./code_preprocessor')
 const PromptTemplates = require('./prompt_templates')
 const QualityEvaluator = require('./quality_evaluator')
 const HealthAnalyzer = require('./health_analyzer')
+const ProgressReporter = require('../utils/progress_reporter')
 
 // MiniMax M2.5: 输入输出总限制 204800 tokens，预留输出 8K + system 2K
 const MAX_CONTEXT_TOKENS = 195000
@@ -64,7 +65,7 @@ const errorLogger = new ErrorLogger()
  * 限制同时执行的异步任务数量，支持超时机制
  */
 class PromisePool {
-  constructor(maxConcurrent, timeout = 60000) {
+  constructor(maxConcurrent, timeout = 1200000) {  // 增加默认超时到20分钟
     this.maxConcurrent = maxConcurrent
     this.timeout = timeout
     this.running = 0
@@ -133,6 +134,50 @@ class RepoAgent {
     this.outputFormat = options.analyzer?.outputFormat || options.outputFormat || 'md'
     this.splitReport = options.analyzer?.splitReport ?? options.splitReport ?? 'section'
     this.secondPass = options.secondPass || options.analyzer?.secondPass || {}
+    this.progress = new ProgressReporter(options.progress || {})
+
+    // ============================================================
+    // 报告生成配置
+    // ============================================================
+    // 控制分析报告中各部分的生成，设置为 false 可节省 token 和时间
+    //
+    // 配置项说明：
+    // | 配置项 | 报告文件 | 节省Token | 节省时间 |
+    // |--------|----------|----------|----------|
+    // | businessIndex | 02-business-index.md | ~1000 | ~3s |
+    // | healthAnalysis | 08-health-analysis.md | ~2000 | ~5s |
+    // | dependencies | 06-dependencies.md | ~500 | ~2s |
+    // | flowAnalysis | 03-flow-analysis.md | ~10000 | ~30s |
+    // | riskAnalysis | 04-risk-analysis.md | ~10000 | ~30s |
+    // | optimization | 05-optimization.md | ~10000 | ~30s |
+    // | fastMode | 关闭上述4个 | ~30000 | ~90s |
+    //
+    // 快速模式 (fastMode) 会一键关闭：
+    // - flowAnalysis (流程分析)
+    // - riskAnalysis (风险分析)
+    // - optimization (优化建议)
+    // - healthAnalysis (健康度分析)
+    // ============================================================
+    const defaultReports = {
+      flowAnalysis: true,       // 跨文件流程分析 (二轮)
+      riskAnalysis: false,       // 风险点与异常处理 (二轮)
+      optimization: false,        // 优化与重构建议 (二轮)
+      dependencies: true,       // 依赖关系图 (首轮)
+      healthAnalysis: false,     // 代码健康度 (首轮)
+      businessIndex: true,      // 业务-代码索引 (首轮)
+      fastMode: false           // 快速模式开关
+    }
+    // 合并用户配置与默认值
+    this.reports = { ...defaultReports, ...options.reports }
+
+    // 快速模式：只生成核心报告，跳过耗时的二轮分析和健康报告
+    if (this.reports.fastMode) {
+      this.reports.flowAnalysis = false
+      this.reports.riskAnalysis = false
+      this.reports.optimization = false
+      this.reports.healthAnalysis = false
+      this.secondPass.enabled = false  // 彻底禁用二轮分析
+    }
   }
   
   async analyze(repoPath, repoName, options = {}) {
@@ -148,57 +193,83 @@ class RepoAgent {
       return this._analyzeIncremental(repoPath, repoName, reportDir, options)
     }
     const analyzeStart = Date.now()
-    console.log(`\n🤖 Agent: 开始分析仓库 ${repoName}`)
-    
+    this.progress.startRepo(repoName, 0)
+
     // 初始化文件缓存
     const fileCache = new FileCache()
     const codePreprocessor = new CodePreprocessor({
       maxTokens: this.analyzer?.maxFileTokens || 6000,
       keepComments: false
     })
-    
+
     // 1. 基础分析
-    console.log(`  📊 分析代码结构...`)
+    this.progress.step('📊 分析代码结构...')
     const analysis = this.analyzer.analyze(repoPath)
-    console.log(`  📁 发现 ${analysis.totalFiles} 个代码文件`)
-    
+    this.progress.startRepo(repoName, analysis.totalFiles)
+
     // 2. 获取 package.json
     const pkg = this.getPackageInfo(repoPath)
-    
+
     // 3. 读取 README
     const readme = this.getReadme(repoPath)
-    
+
     // 4. 生成概述
-    console.log(`  📝 生成仓库概述...`)
+    this.progress.startLLMCall('生成项目概述')
     const overviewStart = Date.now()
     const overview = await this.generateOverview(repoName, pkg, readme, analysis)
-    const durationOverview = Date.now() - overviewStart
-    
+    this.progress.finishLLMCall('项目概述生成', Date.now() - overviewStart)
+
     // 5. 分析核心模块（使用项目概览作为上下文）
-    console.log(`  🔍 分析核心模块...`)
+    this.progress.step('🔍 分析核心模块...')
     const modulesStart = Date.now()
     const modules = await this.analyzeModules(repoPath, analysis, pkg, overview, fileCache, codePreprocessor)
     const durationModules = Date.now() - modulesStart
-    
+
     // 6. 分析 API
-    console.log(`  🌐 分析 API...`)
+    this.progress.step('🌐 分析 API...')
     const apis = this.analyzer.detectAPIs(repoPath)
     const apiDetails = (typeof this.analyzer.detectAPIsDetailed === 'function')
       ? this.analyzer.detectAPIsDetailed(repoPath) : []
 
     // 7. 依赖关系图
-    console.log(`  📦 分析依赖关系...`)
+    this.progress.step('📦 分析依赖关系...')
     const { mermaid: depsMermaid } = analyzeDependencies(repoPath, { maxNodes: 50 })
 
+    // ============================================================
+    // 报告生成控制逻辑
+    // ============================================================
+    // 配置项 this.reports 控制生成哪些报告：
+    // - businessIndex: 业务-代码索引 (02-business-index.md)
+    // - healthAnalysis: 代码健康度 (08-health-analysis.md)
+    // - dependencies: 依赖关系图 (06-dependencies.md)
+    // - flowAnalysis: 跨文件流程分析 (03-flow-analysis.md) - 二轮
+    // - riskAnalysis: 风险点与异常处理 (04-risk-analysis.md) - 二轮
+    // - optimization: 优化与重构建议 (05-optimization.md) - 二轮
+    // - fastMode: 快速模式，一键关闭二轮分析和健康报告
+    // ============================================================
+
     // 8. 构建业务索引（业务概念 → 代码位置）
-    const businessIndex = this.buildBusinessIndex(modules)
+    // 控制: reports.businessIndex
+    let businessIndex = null
+    if (this.reports.businessIndex) {
+      this.progress.step('📋 构建业务索引...')
+      businessIndex = this.buildBusinessIndex(modules)
+    } else {
+      // 即使不生成报告，也需要构建索引用于内部处理
+      businessIndex = this.buildBusinessIndex(modules)
+    }
 
     // 9. 代码健康度分析
-    console.log(`  🏥 分析代码健康度...`)
-    const healthAnalyzer = new HealthAnalyzer()
-    const healthAnalysis = healthAnalyzer.analyze(repoPath, { modules })
+    // 控制: reports.healthAnalysis
+    // 跳过可节省: ~2000 tokens, ~5-10秒
+    let healthAnalysis = null
+    if (this.reports.healthAnalysis) {
+      this.progress.step('🏥 分析代码健康度...')
+      const healthAnalyzer = new HealthAnalyzer()
+      healthAnalysis = healthAnalyzer.analyze(repoPath, { modules })
+    }
 
-    // 10. 生成完整报告
+    // 10. 生成完整报告对象（内存中）
     const report = {
       repoName,
       package: pkg,
@@ -212,32 +283,56 @@ class RepoAgent {
       dependencies: { mermaid: depsMermaid },
       analyzedAt: new Date().toISOString(),
       meta: {
-        duration: { overview: durationOverview, modules: durationModules },
+        duration: { overview: Date.now() - overviewStart, modules: durationModules },
         status: { firstPass: 'ok' }
       }
     }
-    
-    // 10. 保存报告
+
+    // 11. 保存报告到磁盘
+    // 根据配置选择性生成各个报告文件
+    this.progress.step('💾 保存报告...')
     await this.saveReport(repoName, report)
 
-    // 11. 二轮分析（可选）
+    // 12. 二轮分析（流程分析、风险分析、优化建议）
+    // 控制: reports.flowAnalysis, reports.riskAnalysis, reports.optimization
+    // 跳过可节省: ~10000-20000 tokens, ~30-60秒/维度
     let secondPassResult = null
+    const enabledDimensions = []
+
+    // 检查哪些维度被启用
     if (this.secondPass?.enabled && this.secondPass?.autoRun) {
-      try {
-        const secondPassStart = Date.now()
-        secondPassResult = await this.runSecondPass(reportDir, repoName)
-        report.meta.duration.secondPass = Date.now() - secondPassStart
-        report.meta.status.secondPass = this._buildSecondPassStatus(secondPassResult)
-      } catch (e) {
-        console.log(`  ⚠️ 二轮分析失败: ${e.message}`)
-        report.meta.status.secondPass = { error: e.message }
+      if (this.reports.flowAnalysis) enabledDimensions.push('flow')
+      if (this.reports.riskAnalysis) enabledDimensions.push('risk')
+      if (this.reports.optimization) enabledDimensions.push('optimization')
+
+      // 只有启用维度 > 0 时才执行二轮分析
+      if (enabledDimensions.length > 0) {
+        try {
+          this.progress.step(`📋 执行二轮分析 (${enabledDimensions.join(', ')})...`)
+          // 临时修改配置，只分析启用的维度
+          const originalDimensions = this.secondPass.dimensions
+          this.secondPass.dimensions = enabledDimensions
+
+          const secondPassStart = Date.now()
+          secondPassResult = await this.runSecondPass(reportDir, repoName)
+          report.meta.duration.secondPass = Date.now() - secondPassStart
+          report.meta.status.secondPass = this._buildSecondPassStatus(secondPassResult)
+
+          // 恢复原始配置
+          this.secondPass.dimensions = originalDimensions
+        } catch (e) {
+          this.progress.warn(`二轮分析失败: ${e.message}`)
+          report.meta.status.secondPass = { error: e.message }
+        }
       }
+      // 如果 enabledDimensions.length === 0，说明所有维度都被禁用，直接跳过
     }
     report.meta.duration.total = Date.now() - analyzeStart
     this._saveMeta(reportDir, report.meta)
 
     this._writeLastAnalyzed(reportDir)
-    console.log(`  ✅ 分析完成`)
+    const stats = this.progress.getStats()
+    this.progress.success(`分析完成 (耗时: ${this.progress.formatTime(report.meta.duration.total)})`)
     return report
   }
 
@@ -474,10 +569,9 @@ ${readme || '无'}
   
   async analyzeModules(repoPath, analysis, pkg, projectOverview, fileCache, codePreprocessor) {
     const files = analysis.files
-    console.log(`  📂 开始分析 ${files.length} 个文件...`)
 
     const maxConcurrent = this.llm?.maxConcurrentAnalysis || 3
-    const timeout = this.batch?.timeoutMs || 60000
+    const timeout = 1200000 // 增加超时到20分钟，确保复杂的大型项目有足够时间分析
     const pool = new PromisePool(maxConcurrent, timeout)
     const results = []
     let completedCount = 0
@@ -486,9 +580,7 @@ ${readme || '无'}
       pool.add(async () => {
         const result = await this.analyzeFileWithContext(repoPath, file, pkg, projectOverview, fileCache, codePreprocessor)
         completedCount++
-        if (completedCount % 5 === 0 || completedCount === files.length) {
-          console.log(`  🔍 已分析 ${completedCount}/${files.length} 个文件`)
-        }
+        this.progress.updateFileProgress(completedCount, files.length)
         return result
       }).then(result => results.push(result))
     }
@@ -829,7 +921,7 @@ ${content}
   async analyzeLargeFile(file, content, pkg, projectOverview, maxTokens) {
     // 1. 拆分为多个段
     const segments = this.splitFileByTokens(content, maxTokens)
-    console.log(`    📄 大文件拆分: ${file.path} → ${segments.length} 段`)
+    this.progress.startLargeFile(file.path, segments.length)
 
     // 2. 串行分析各段（带上下文传递）
     const segmentResults = []
@@ -837,24 +929,26 @@ ${content}
 
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i]
-      console.log(`      🔍 分析第 ${i + 1}/${segments.length} 段 (行 ${seg.startLine}-${seg.startLine + seg.lines - 1})`)
-      
+      this.progress.updateSegmentProgress(i + 1, segments.length)
+
       const result = await this.analyzeFileSegment(
         file, seg, i + 1, segments.length, pkg, projectOverview, previousContext
       )
       segmentResults.push(result)
-      
+
       // 提取本段上下文，传递给下一段
       previousContext = this.extractSegmentContext(result, i + 1)
     }
 
     // 3. 合并结果
+    this.progress.startLLMCall('合并分段结果')
     const mergedResult = await this.mergeSegmentResults(file, segmentResults, projectOverview)
+    this.progress.finishLLMCall('分段合并完成', 0)
 
-    return { 
-      name: file.path, 
-      path: file.path, 
-      lang: file.lang, 
+    return {
+      name: file.path,
+      path: file.path,
+      lang: file.lang,
       fullAnalysis: mergedResult.fullAnalysis,
       yamlData: mergedResult.yamlData
     }
@@ -1362,13 +1456,15 @@ ${chunk.content}
     }
 
     // 3. 业务索引
-    const indexMd = this.generateBusinessIndexSection(report, repoName)
-    const indexPath = path.join(dir, '02-business-index.md')
-    fs.writeFileSync(indexPath, indexMd, 'utf8')
-    savedFiles.push('02-business-index.md')
+    if (this.reports.businessIndex) {
+      const indexMd = this.generateBusinessIndexSection(report, repoName)
+      const indexPath = path.join(dir, '02-business-index.md')
+      fs.writeFileSync(indexPath, indexMd, 'utf8')
+      savedFiles.push('02-business-index.md')
+    }
 
     // 4. 依赖关系图
-    if (report.dependencies?.mermaid) {
+    if (this.reports.dependencies && report.dependencies?.mermaid) {
       const depsMd = `# ${repoName} - 依赖关系图\n\n${baseMeta}${report.dependencies.mermaid}\n\n---\n\n*本报告由 AI 代码分析 Agent 自动生成*`
       fs.writeFileSync(path.join(dir, '06-dependencies.md'), depsMd, 'utf8')
       savedFiles.push('06-dependencies.md')
@@ -1382,7 +1478,7 @@ ${chunk.content}
     }
 
     // 6. 代码健康度分析
-    if (report.healthAnalysis) {
+    if (this.reports.healthAnalysis && report.healthAnalysis) {
       const healthAnalyzer = new HealthAnalyzer()
       const healthMd = healthAnalyzer.generateReport(report.healthAnalysis, repoName)
       fs.writeFileSync(path.join(dir, '08-health-analysis.md'), healthMd, 'utf8')
@@ -1400,7 +1496,10 @@ ${chunk.content}
 |------|------|
 | [00-overview.md](./00-overview.md) | 项目概述、代码统计、Package 信息 |
 ${savedFiles.filter(f => f.startsWith('01-')).map(f => `| [${f}](./${f}) | 文件分析 |`).join('\n')}
-| [02-business-index.md](./02-business-index.md) | 业务-代码索引 |
+${savedFiles.includes('02-business-index.md') ? '| [02-business-index.md](./02-business-index.md) | 业务-代码索引 |' : ''}
+${savedFiles.includes('03-flow-analysis.md') ? '| [03-flow-analysis.md](./03-flow-analysis.md) | 跨文件流程与调用链 |' : ''}
+${savedFiles.includes('04-risk-analysis.md') ? '| [04-risk-analysis.md](./04-risk-analysis.md) | 风险点与异常处理 |' : ''}
+${savedFiles.includes('05-optimization.md') ? '| [05-optimization.md](./05-optimization.md) | 优化与重构建议 |' : ''}
 ${savedFiles.includes('06-dependencies.md') ? '| [06-dependencies.md](./06-dependencies.md) | 依赖关系图 |' : ''}
 ${savedFiles.includes('07-api-doc.md') ? '| [07-api-doc.md](./07-api-doc.md) | API 文档 |' : ''}
 ${savedFiles.includes('08-health-analysis.md') ? '| [08-health-analysis.md](./08-health-analysis.md) | 代码健康度 |' : ''}

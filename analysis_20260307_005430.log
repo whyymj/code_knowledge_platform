@@ -1,0 +1,46 @@
+============================================================
+仓库扫描器 + AI 分析器 v2.0
+============================================================
+扫描目录: /Users/wuhao/Desktop/smzdm
+AI 分析: 开启
+近期跳过: 24h 内已分析
+
+✓ 文档存储初始化完成
+开始扫描仓库...
+✓ 发现 147 个 Team 仓库
+✓ AI 分析 Agent 已初始化
+  [1/147] aigc_lowcode -> 低代码/AIGC / Vue3
+
+🤖 Agent: 开始分析仓库 aigc_lowcode
+  📊 分析代码结构...
+  📁 发现 142 个代码文件
+  📝 生成仓库概述...
+  🔍 分析核心模块...
+  📂 开始分析 142 个文件...
+  🔍 已分析 5/142 个文件
+  🔍 已分析 10/142 个文件
+  🔍 已分析 15/142 个文件
+  🔍 已分析 20/142 个文件
+  🔍 已分析 25/142 个文件
+  🔍 已分析 30/142 个文件
+  🔍 已分析 35/142 个文件
+  🔍 已分析 40/142 个文件
+  🔍 已分析 45/142 个文件
+  🔍 已分析 50/142 个文件
+  🔍 已分析 55/142 个文件
+  🔍 已分析 60/142 个文件
+  🔍 已分析 65/142 个文件
+  🔍 已分析 70/142 个文件
+  🔍 已分析 75/142 个文件
+  🔍 已分析 80/142 个文件
+  🔍 已分析 85/142 个文件
+/Users/wuhao/Desktop/smzdm/code-knowledge-platform/analyzer/repo_agent.js:78
+        reject(new Error(`Task timeout after ${this.timeout}ms`))
+               ^
+
+Error: Task timeout after 1200000ms
+    at Timeout._onTimeout (/Users/wuhao/Desktop/smzdm/code-knowledge-platform/analyzer/repo_agent.js:78:16)
+    at listOnTimeout (node:internal/timers:605:17)
+    at process.processTimers (node:internal/timers:541:7)
+
+Node.js v24.13.1

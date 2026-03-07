@@ -26,6 +26,7 @@ class LLMClient {
   }
   
   async chat(messages, options = {}) {
+    const timeout = options.timeout || 300000  // 默认5分钟超时
     const payload = {
       model: this.model,
       messages: messages,
@@ -33,8 +34,8 @@ class LLMClient {
       max_tokens: options.max_tokens || 4096,
       stream: false
     }
-    
-    return this.request('/v1/text/chatcompletion_v2', payload)
+
+    return this.requestWithTimeout('/v1/text/chatcompletion_v2', payload, timeout)
   }
   
   async chatWithSystem(system, userMsg, options = {}) {
@@ -47,17 +48,17 @@ class LLMClient {
   request(endpoint, payload) {
     return new Promise((resolve, reject) => {
       const url = new URL(endpoint, this.baseUrl)
-      
+
       const headers = {
         'Authorization': `Bearer ${this.apiKey}`,
         'Content-Type': 'application/json',
         'Accept': 'application/json'
       }
-      
+
       if (this.groupId) {
         headers['GroupId'] = this.groupId
       }
-      
+
       const options = {
         hostname: url.hostname,
         port: url.port || (url.protocol === 'https:' ? 443 : 80),
@@ -65,11 +66,11 @@ class LLMClient {
         method: 'POST',
         headers: headers
       }
-      
+
       const protocol = url.protocol === 'https:' ? https : http
       const req = protocol.request(options, (res) => {
         let data = ''
-        
+
         res.on('data', chunk => data += chunk)
         res.on('end', () => {
           try {
@@ -86,10 +87,28 @@ class LLMClient {
           }
         })
       })
-      
+
       req.on('error', reject)
       req.write(JSON.stringify(payload))
       req.end()
+    })
+  }
+
+  requestWithTimeout(endpoint, payload, timeout) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`LLM 请求超时 (${timeout}ms)`))
+      }, timeout)
+
+      this.request(endpoint, payload)
+        .then(result => {
+          clearTimeout(timer)
+          resolve(result)
+        })
+        .catch(error => {
+          clearTimeout(timer)
+          reject(error)
+        })
     })
   }
   

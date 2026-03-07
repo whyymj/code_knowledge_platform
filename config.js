@@ -1,5 +1,12 @@
 const path = require('path')
 
+// 加载环境变量
+try {
+  require('dotenv').config({ override: true })
+} catch (e) {
+  // dotenv 可能未安装
+}
+
 module.exports = {
   // 扫描根目录
   root: process.argv[2] || process.cwd(),
@@ -60,7 +67,7 @@ module.exports = {
     delayBetweenRepos: 2000,   // 仓库间延迟 ms，让 CPU/内存释放
     delayBetweenChunks: 500,   // 首轮 chunk 间延迟 ms
     skipRecentHours: 24,       // 24 小时内已分析的仓库跳过，0 表示不跳过
-    timeoutMs: 60000           // 任务超时时间 ms
+    timeoutMs: 600000          // 任务超时时间 ms (10分钟)，为复杂项目提供更长时间
   },
 
   // 二轮分析：基于首轮报告做深度分析（流程、风险、优化）
@@ -75,5 +82,21 @@ module.exports = {
     retryDelayMs: 1000,
     retryMaxDelayMs: 10000,
     preferJsonInput: true
+  },
+
+  // 报告生成配置（可选择性生成，节省 token 和时间）
+  reports: {
+    // 二轮分析报告维度
+    flowAnalysis: true,          // 03-flow-analysis.md - 跨文件流程分析
+    riskAnalysis: true,          // 04-risk-analysis.md - 风险点与异常处理
+    optimization: true,          // 05-optimization.md - 优化与重构建议
+
+    // 首轮分析报告
+    dependencies: true,          // 06-dependencies.md - 依赖关系图
+    healthAnalysis: true,        // 08-health-analysis.md - 代码健康度
+    businessIndex: true,         // 02-business-index.md - 业务-代码索引
+
+    // 快速模式（节省 token，只生成核心报告）
+    fastMode: false              // true=只生成概述和文件分析，跳过二轮分析和健康报告
   }
 }
